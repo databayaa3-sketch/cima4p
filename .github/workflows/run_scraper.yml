@@ -1,14 +1,18 @@
-name: Scrape cima4p (requests + TMDB)
+name: Scrape cima4p to Supabase
 
 on:
   workflow_dispatch:
     inputs:
-      page_url:
-        description: "Catalog page URL"
+      start_page:
+        description: "Start page number"
         required: true
-        default: "https://y.cima4p.com/page/1/"
-      max_items:
-        description: "Max episodes to process (0 = all)"
+        default: "1"
+      max_pages:
+        description: "Max pages to scrape (0 = until end)"
+        required: true
+        default: "1"
+      max_items_per_page:
+        description: "Max episodes per page (0 = all)"
         required: true
         default: "10"
 
@@ -29,7 +33,11 @@ jobs:
 
       - name: Run scraper
         env:
-          PAGE_URL: ${{ github.event.inputs.page_url }}
-          MAX_ITEMS: ${{ github.event.inputs.max_items }}
+          BASE_PAGE_TEMPLATE: "https://y.cima4p.com/page/{page}/"
+          START_PAGE: ${{ github.event.inputs.start_page }}
+          MAX_PAGES: ${{ github.event.inputs.max_pages }}
+          MAX_ITEMS_PER_PAGE: ${{ github.event.inputs.max_items_per_page }}
           TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
         run: python scraper_requests.py
