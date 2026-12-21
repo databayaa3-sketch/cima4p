@@ -1,4 +1,4 @@
-name: Scrape cima4p (requests only)
+name: Scrape cima4p (requests + TMDB)
 
 on:
   workflow_dispatch:
@@ -8,7 +8,7 @@ on:
         required: true
         default: "https://y.cima4p.com/page/1/"
       max_items:
-        description: "Max episodes to process"
+        description: "Max episodes to process (0 = all)"
         required: true
         default: "10"
 
@@ -16,16 +16,20 @@ jobs:
   scrape:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repo
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+      - name: Setup Python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - run: pip install requests beautifulsoup4
+      - name: Install dependencies
+        run: pip install requests beautifulsoup4
 
       - name: Run scraper
         env:
           PAGE_URL: ${{ github.event.inputs.page_url }}
           MAX_ITEMS: ${{ github.event.inputs.max_items }}
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
         run: python scraper_requests.py
