@@ -1,0 +1,34 @@
+name: Run Cima4p Scraper Test
+
+on:
+  workflow_dispatch:
+    inputs:
+      episode_url:
+        description: "Episode page URL"
+        required: true
+        default: "https://y.cima4p.com/video/byt-baba-s02e17/"
+      post_id:
+        description: "WordPress post_id"
+        required: true
+        default: "252901"
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install requests beautifulsoup4
+
+      - name: Run scraper
+        env:
+          EPISODE_URL: ${{ github.event.inputs.episode_url }}
+          POST_ID: ${{ github.event.inputs.post_id }}
+        run: python scraper.py
