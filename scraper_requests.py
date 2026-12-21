@@ -5,9 +5,15 @@ from urllib.parse import urljoin
 import requests
 from bs4 import BeautifulSoup
 
-PAGE_URL = os.getenv("PAGE_URL", "https://y.cima4p.com/page/1/")
-MAX_ITEMS = int(os.getenv("MAX_ITEMS", "10"))
+BASE_PAGE_TEMPLATE = os.getenv("BASE_PAGE_TEMPLATE", "https://y.cima4p.com/page/{page}/")
+START_PAGE = int(os.getenv("START_PAGE", "1"))
+MAX_PAGES = int(os.getenv("MAX_PAGES", "0"))  # 0 = حتى نهاية الصفحات المتاحة
+MAX_ITEMS_PER_PAGE = int(os.getenv("MAX_ITEMS_PER_PAGE", "0"))  # 0 = كل الحلقات في الصفحة
+
 TMDB_API_KEY = os.getenv("TMDB_API_KEY", "").strip()
+SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
+SUPABASE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+
 AJAX_URL = "https://y.cima4p.com/wp-content/themes/cima2026/admin-ajax.php"
 
 USER_AGENT = (
@@ -27,27 +33,18 @@ def detect_language(text: str) -> str:
 
 def extract_series_name(title: str) -> str:
     name = title.strip()
-
-    # إزالة البادئات الشائعة
     name = re.sub(r"^(?:مسلسل|انمي|أنمي|برنامج)\s+", "", name)
-
-    # قص أي شيء يبدأ من الحلقة / الموسم / اللغة / SxxExx
     name = re.split(
         r"\s+(?:الحلقة|حلقة|الموسم|موسم|مدبلج(?:ة)?|مترجم(?:ة)?|عربي(?:ة)?|[Ss]\d{1,2}\s*[Ee]\d{1,4})\b",
         name,
         maxsplit=1,
     )[0]
-
-    # إزالة أرقام مكتوبة بالحروف لو فضلت في الآخر
     name = re.sub(
         r"\s+(?:الأولى|الثانية|الثالثة|الرابعة|الخامسة|السادسة|السابعة|الثامنة|التاسعة|العاشرة|الحادية عشر|الثانية عشر|الثالثة عشر|الرابعة عشر|الخامسة عشر|السادسة عشر|السابعة عشر)\s*$",
         "",
         name,
     )
-
-    # إزالة رقم موسم مفرد في نهاية الاسم (مثل "بيت بابا 2" -> "بيت بابا")
     name = re.sub(r"\s+\d{1,2}$", "", name)
-
     return re.sub(r"\s+", " ", name).strip()
 
 
@@ -55,13 +52,11 @@ def parse_season_episode(title: str, url: str):
     season = None
     episode = None
 
-    # من الرابط أولاً (مثل s02e17)
     m_slug = re.search(r"[sS](\d{1,2})[eE](\d{1,4})", url)
     if m_slug:
         season = int(m_slug.group(1))
         episode = int(m_slug.group(2))
 
-    # من العنوان لو الموسم لسه غير معروف
     if season is None:
         m_title_s = re.search(r"(?:الموسم|موسم)\s*(\d{1,2})", title)
         if m_title_s:
@@ -83,6 +78,8 @@ def parse_season_episode(title: str, url: str):
 
     if season is None:
         season = 1
+    if episode is None:
+        episode = 0
 
     return season, episode
 
@@ -113,9 +110,11 @@ def extract_poster(html: str, base_url: str, fallback: str | None):
 
 def collect_episodes(session: requests.Session, page_url: str):
     r = session.get(page_url, timeout=25)
+    if r.status_code == 404:
+        return [], True
     r.raise_for_status()
-    soup = BeautifulSoup(r.text, "html.parser")
 
+    soup = BeautifulSoup(r.text, "html.parser")
     seen = set()
     items = []
     for a in soup.select('a[href*="/video/"]'):
@@ -147,7 +146,7 @@ def collect_episodes(session: requests.Session, page_url: str):
             "language": detect_language(full_text),
             "card_thumb": thumb,
         })
-    return items
+    return items, False
 
 
 def fetch_download_links(session: requests.Session, episode_url: str, post_id: str):
@@ -177,11 +176,12 @@ def fetch_download_links(session: requests.Session, episode_url: str, post_id: s
     return r.status_code, links, r.text[:300]
 
 
-def fetch_tmdb_tv(series_name: str, api_key: str, season: int | None = None):
+def fetch_tmdb_tv(series_name: str, api_key: str):
     if not series_name or not api_key:
         return None
 
     base_url = "https://api.themoviedb.org/3"
+    img_base = "https://image.tmdb.org/t/p"
     queries = [
         {"query": series_name, "language": "ar-EG"},
         {"query": series_name, "language": "ar"},
@@ -206,32 +206,212 @@ def fetch_tmdb_tv(series_name: str, api_key: str, season: int | None = None):
         return None
 
     tv_id = best["id"]
-    details = {}
+    ar_data, en_data = {}, {}
+
     try:
-        r_det = requests.get(
+        r_ar = requests.get(
             f"{base_url}/tv/{tv_id}",
-            params={"api_key": api_key, "language": "ar-EG"},
-            timeout=15,
+            params={
+                "api_key": api_key,
+                "language": "ar",
+                "append_to_response": "external_ids,content_ratings,credits,videos,images",
+                "include_image_language": "ar,en,null",
+            },
+            timeout=20,
         )
-        if r_det.ok:
-            details = r_det.json()
+        if r_ar.ok:
+            ar_data = r_ar.json()
     except requests.RequestException:
         pass
 
-    poster_path = details.get("poster_path") or best.get("poster_path")
-    backdrop_path = details.get("backdrop_path") or best.get("backdrop_path")
+    try:
+        r_en = requests.get(
+            f"{base_url}/tv/{tv_id}",
+            params={"api_key": api_key, "language": "en-US", "append_to_response": "videos"},
+            timeout=20,
+        )
+        if r_en.ok:
+            en_data = r_en.json()
+    except requests.RequestException:
+        pass
+
+    if not ar_data and not en_data:
+        return None
+
+    first_air_date = ar_data.get("first_air_date") or en_data.get("first_air_date")
+    release_year = first_air_date[:4] if first_air_date else None
+
+    rate = None
+    ratings = (ar_data.get("content_ratings") or {}).get("results") or []
+    for preferred in ("EG", "SA", "US"):
+        match = next((x.get("rating") for x in ratings if x.get("iso_3166_1") == preferred and x.get("rating")), None)
+        if match:
+            rate = match
+            break
+    if not rate and ratings:
+        rate = ratings[0].get("rating")
+
+    origin_countries = ar_data.get("origin_country") or en_data.get("origin_country") or []
+    country = ", ".join(origin_countries) if origin_countries else None
+
+    genres_list = ar_data.get("genres") or en_data.get("genres") or []
+    genres = ", ".join([g["name"] for g in genres_list if g.get("name")]) if genres_list else None
+    category = genres_list[0]["name"] if genres_list else None
+
+    networks = [
+        {
+            "id": n.get("id"),
+            "name": n.get("name"),
+            "logo_url": f"{img_base}/w300{n['logo_path']}" if n.get("logo_path") else None,
+            "origin_country": n.get("origin_country"),
+        }
+        for n in (ar_data.get("networks") or en_data.get("networks") or [])
+    ]
+
+    logos = ((ar_data.get("images") or {}).get("logos")) or []
+    logo_ar = next((f"{img_base}/original{l['file_path']}" for l in logos if l.get("iso_639_1") == "ar" and l.get("file_path")), None)
+    logo_en = next((f"{img_base}/original{l['file_path']}" for l in logos if l.get("iso_639_1") == "en" and l.get("file_path")), None)
+
+    def pick_trailer(videos_list):
+        for v in videos_list or []:
+            if v.get("site") == "YouTube" and v.get("type") == "Trailer" and v.get("key"):
+                return f"https://www.youtube.com/watch?v={v['key']}"
+        for v in videos_list or []:
+            if v.get("site") == "YouTube" and v.get("key"):
+                return f"https://www.youtube.com/watch?v={v['key']}"
+        return None
+
+    trailer_url = pick_trailer((ar_data.get("videos") or {}).get("results")) or pick_trailer(
+        (en_data.get("videos") or {}).get("results")
+    )
+
+    seasons_summary = [
+        {
+            "season_number": s.get("season_number"),
+            "name": s.get("name"),
+            "episode_count": s.get("episode_count"),
+            "air_date": s.get("air_date"),
+            "poster_url": f"{img_base}/w500{s['poster_path']}" if s.get("poster_path") else None,
+        }
+        for s in (ar_data.get("seasons") or en_data.get("seasons") or [])
+    ]
+
+    cast_raw = ((ar_data.get("credits") or {}).get("cast")) or []
+    cast_members = [
+        {
+            "id": c.get("id"),
+            "name": c.get("name"),
+            "character": c.get("character"),
+            "profile_url": f"{img_base}/w185{c['profile_path']}" if c.get("profile_path") else None,
+        }
+        for c in cast_raw[:15]
+    ]
+
+    poster_path = ar_data.get("poster_path") or en_data.get("poster_path") or best.get("poster_path")
+    backdrop_path = ar_data.get("backdrop_path") or en_data.get("backdrop_path") or best.get("backdrop_path")
+    story_ar = ar_data.get("overview") or None
+    story_en = en_data.get("overview") or None
 
     return {
+        "release_year": release_year,
+        "rate": rate,
+        "language": ar_data.get("original_language") or en_data.get("original_language"),
+        "country": country,
+        "story": story_ar or story_en,
+        "category": category,
         "tmdb_id": tv_id,
-        "name": details.get("name") or best.get("name"),
-        "original_name": details.get("original_name") or best.get("original_name"),
-        "first_air_date": details.get("first_air_date"),
-        "vote_average": details.get("vote_average"),
-        "overview": details.get("overview"),
-        "poster_url": f"https://image.tmdb.org/t/p/w500{poster_path}" if poster_path else None,
-        "backdrop_url": f"https://image.tmdb.org/t/p/w1280{backdrop_path}" if backdrop_path else None,
-        "season_requested": season,
+        "imdb_id": (ar_data.get("external_ids") or {}).get("imdb_id"),
+        "release_date": first_air_date,
+        "last_air_date": ar_data.get("last_air_date") or en_data.get("last_air_date"),
+        "status": ar_data.get("status") or en_data.get("status"),
+        "number_of_seasons": ar_data.get("number_of_seasons") or en_data.get("number_of_seasons"),
+        "number_of_episodes": ar_data.get("number_of_episodes") or en_data.get("number_of_episodes"),
+        "episode_run_time": ar_data.get("episode_run_time") or en_data.get("episode_run_time") or [],
+        "tmdb_rating": round(float(ar_data.get("vote_average") or en_data.get("vote_average") or 0), 2),
+        "votes": ar_data.get("vote_count") or en_data.get("vote_count") or 0,
+        "genres": genres,
+        "networks": networks,
+        "title_ar": ar_data.get("name") or None,
+        "title_en": en_data.get("name") or ar_data.get("original_name") or None,
+        "story_ar": story_ar,
+        "story_en": story_en,
+        "tagline_ar": ar_data.get("tagline") or None,
+        "tagline_en": en_data.get("tagline") or None,
+        "mdb_cover_url": f"{img_base}/w500{poster_path}" if poster_path else None,
+        "backdrop_url": f"{img_base}/w1280{backdrop_path}" if backdrop_path else None,
+        "logo_en_url": logo_en,
+        "logo_ar_url": logo_ar,
+        "trailer_url": trailer_url,
+        "seasons_summary": seasons_summary,
+        "cast_members": cast_members,
     }
+
+
+def sb_headers():
+    return {
+        "apikey": SUPABASE_KEY,
+        "Authorization": f"Bearer {SUPABASE_KEY}",
+        "Content-Type": "application/json",
+        "Prefer": "return=representation,resolution=merge-duplicates",
+    }
+
+
+def upsert_series(payload: dict) -> int | None:
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        return None
+
+    tmdb_id = payload.get("tmdb_id")
+    if tmdb_id:
+        r = requests.post(
+            f"{SUPABASE_URL}/rest/v1/series?on_conflict=tmdb_id",
+            headers=sb_headers(),
+            json=payload,
+            timeout=20,
+        )
+        if r.ok and r.json():
+            return r.json()[0]["id"]
+
+    # Fallback لو مفيش tmdb_id: ابحث بالـ parsed_title
+    parsed = payload.get("parsed_title")
+    if parsed:
+        r_get = requests.get(
+            f"{SUPABASE_URL}/rest/v1/series",
+            headers=sb_headers(),
+            params={"parsed_title": f"eq.{parsed}", "select": "id", "limit": 1},
+            timeout=20,
+        )
+        if r_get.ok and r_get.json():
+            series_id = r_get.json()[0]["id"]
+            requests.patch(
+                f"{SUPABASE_URL}/rest/v1/series?id=eq.{series_id}",
+                headers=sb_headers(),
+                json=payload,
+                timeout=20,
+            )
+            return series_id
+
+    r_ins = requests.post(
+        f"{SUPABASE_URL}/rest/v1/series",
+        headers=sb_headers(),
+        json=payload,
+        timeout=20,
+    )
+    if r_ins.ok and r_ins.json():
+        return r_ins.json()[0]["id"]
+    return None
+
+
+def upsert_episode(payload: dict):
+    if not SUPABASE_URL or not SUPABASE_KEY:
+        return
+    r = requests.post(
+        f"{SUPABASE_URL}/rest/v1/episodes?on_conflict=source_url",
+        headers=sb_headers(),
+        json=payload,
+        timeout=20,
+    )
+    if not r.ok:
+        print(f"[WARN] episode upsert failed: {r.status_code} {r.text[:200]}")
 
 
 def main():
@@ -241,45 +421,91 @@ def main():
         "Accept-Language": "en-US,en;q=0.5",
     })
 
-    episodes = collect_episodes(session, PAGE_URL)
-    if MAX_ITEMS > 0:
-        episodes = episodes[:MAX_ITEMS]
-
     tmdb_cache: dict[str, dict | None] = {}
-    results = []
+    series_id_cache: dict[str, int | None] = {}
+    summary = []
 
-    for ep in episodes:
-        series_name = ep["series_name"]
-        if series_name not in tmdb_cache:
-            tmdb_cache[series_name] = fetch_tmdb_tv(series_name, TMDB_API_KEY, ep["season"])
+    page = START_PAGE
+    pages_processed = 0
 
-        entry = {
-            **ep,
-            "post_id": None,
-            "poster": ep["card_thumb"],
-            "download_links": [],
-            "ajax_status": None,
-            "tmdb": tmdb_cache[series_name],
-        }
+    while True:
+        if MAX_PAGES > 0 and pages_processed >= MAX_PAGES:
+            break
 
-        try:
-            r_ep = session.get(ep["url"], timeout=25)
-            entry["poster"] = extract_poster(r_ep.text, ep["url"], ep["card_thumb"])
-            post_id = extract_post_id(r_ep.text)
-            entry["post_id"] = post_id
+        page_url = BASE_PAGE_TEMPLATE.format(page=page)
+        print(f"[PAGE {page}] {page_url}")
+        episodes, is_not_found = collect_episodes(session, page_url)
+        if is_not_found or not episodes:
+            print(f"[STOP] No more episodes at page {page}.")
+            break
 
-            if post_id:
-                status, links, preview = fetch_download_links(session, ep["url"], post_id)
-                entry["ajax_status"] = status
-                entry["download_links"] = links
-                if not links:
-                    entry["ajax_preview"] = preview
-        except Exception as e:
-            entry["error"] = str(e)
+        if MAX_ITEMS_PER_PAGE > 0:
+            episodes = episodes[:MAX_ITEMS_PER_PAGE]
 
-        results.append(entry)
+        for ep in episodes:
+            series_name = ep["series_name"]
+            if series_name not in tmdb_cache:
+                tmdb_cache[series_name] = fetch_tmdb_tv(series_name, TMDB_API_KEY)
+            tmdb_info = tmdb_cache[series_name] or {}
 
-    print(json.dumps(results, ensure_ascii=False, indent=2))
+            poster = ep["card_thumb"]
+            post_id = None
+            ajax_status = None
+            ajax_preview = None
+            download_links = []
+
+            try:
+                r_ep = session.get(ep["url"], timeout=25)
+                poster = extract_poster(r_ep.text, ep["url"], ep["card_thumb"])
+                post_id = extract_post_id(r_ep.text)
+                if post_id:
+                    ajax_status, download_links, ajax_preview = fetch_download_links(
+                        session, ep["url"], post_id
+                    )
+            except Exception as e:
+                ajax_preview = f"error: {e}"
+
+            series_payload = {
+                "source_url": ep["url"],
+                "parsed_title": series_name,
+                "cover_url": poster,
+                "language": ep["language"],
+                **tmdb_info,
+            }
+
+            if series_name not in series_id_cache:
+                series_id_cache[series_name] = upsert_series(series_payload)
+            series_id = series_id_cache[series_name]
+
+            if series_id is not None:
+                episode_payload = {
+                    "series_id": series_id,
+                    "wp_post_id": int(post_id) if post_id and post_id.isdigit() else None,
+                    "title": ep["title"],
+                    "season_number": ep["season"],
+                    "episode_number": ep["episode"],
+                    "language": ep["language"],
+                    "source_url": ep["url"],
+                    "poster_url": poster,
+                    "download_links": download_links,
+                    "ajax_status": ajax_status,
+                    "ajax_preview": None if download_links else ajax_preview,
+                }
+                upsert_episode(episode_payload)
+
+            summary.append({
+                "page": page,
+                "series_name": series_name,
+                "series_id": series_id,
+                "season": ep["season"],
+                "episode": ep["episode"],
+                "links_count": len(download_links),
+            })
+
+        pages_processed += 1
+        page += 1
+
+    print(json.dumps({"total_processed": len(summary), "items": summary}, ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":
