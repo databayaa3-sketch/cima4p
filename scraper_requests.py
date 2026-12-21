@@ -23,6 +23,10 @@ USER_AGENT = (
 )
 
 
+def log(msg: str):
+    print(msg, flush=True)
+
+
 def detect_language(text: str) -> str:
     if "مدبلج" in text:
         return "مدبلج"
@@ -244,7 +248,10 @@ def fetch_tmdb_tv(series_name: str, api_key: str):
     rate = None
     ratings = (ar_data.get("content_ratings") or {}).get("results") or []
     for preferred in ("EG", "SA", "US"):
-        match = next((x.get("rating") for x in ratings if x.get("iso_3166_1") == preferred and x.get("rating")), None)
+        match = next(
+            (x.get("rating") for x in ratings if x.get("iso_3166_1") == preferred and x.get("rating")),
+            None,
+        )
         if match:
             rate = match
             break
@@ -269,8 +276,14 @@ def fetch_tmdb_tv(series_name: str, api_key: str):
     ]
 
     logos = ((ar_data.get("images") or {}).get("logos")) or []
-    logo_ar = next((f"{img_base}/original{l['file_path']}" for l in logos if l.get("iso_639_1") == "ar" and l.get("file_path")), None)
-    logo_en = next((f"{img_base}/original{l['file_path']}" for l in logos if l.get("iso_639_1") == "en" and l.get("file_path")), None)
+    logo_ar = next(
+        (f"{img_base}/original{l['file_path']}" for l in logos if l.get("iso_639_1") == "ar" and l.get("file_path")),
+        None,
+    )
+    logo_en = next(
+        (f"{img_base}/original{l['file_path']}" for l in logos if l.get("iso_639_1") == "en" and l.get("file_path")),
+        None,
+    )
 
     def pick_trailer(videos_list):
         for v in videos_list or []:
@@ -371,7 +384,6 @@ def upsert_series(payload: dict) -> int | None:
         if r.ok and r.json():
             return r.json()[0]["id"]
 
-    # Fallback لو مفيش tmdb_id: ابحث بالـ parsed_title
     parsed = payload.get("parsed_title")
     if parsed:
         r_get = requests.get(
@@ -398,6 +410,8 @@ def upsert_series(payload: dict) -> int | None:
     )
     if r_ins.ok and r_ins.json():
         return r_ins.json()[0]["id"]
+
+    log(f"[WARN] series upsert failed: {r_ins.status_code} {r_ins.text[:200]}")
     return None
 
 
@@ -411,7 +425,7 @@ def upsert_episode(payload: dict):
         timeout=20,
     )
     if not r.ok:
-        print(f"[WARN] episode upsert failed: {r.status_code} {r.text[:200]}")
+        log(f"[WARN] episode upsert failed: {r.status_code} {r.text[:200]}")
 
 
 def main():
@@ -427,26 +441,37 @@ def main():
 
     page = START_PAGE
     pages_processed = 0
+    total_episodes_saved = 0
+    total_links_found = 0
 
     while True:
         if MAX_PAGES > 0 and pages_processed >= MAX_PAGES:
+            log(f"[STOP] Reached MAX_PAGES={MAX_PAGES}")
             break
 
         page_url = BASE_PAGE_TEMPLATE.format(page=page)
-        print(f"[PAGE {page}] {page_url}")
+        max_p_label = str(MAX_PAGES) if MAX_PAGES > 0 else "∞"
+        log(f"=== [PAGE {page} | run {pages_processed + 1}/{max_p_label}] Fetching {page_url} ===")
+
         episodes, is_not_found = collect_episodes(session, page_url)
         if is_not_found or not episodes:
-            print(f"[STOP] No more episodes at page {page}.")
+            log(f"[STOP] No more episodes at page {page} (404 or empty).")
             break
 
         if MAX_ITEMS_PER_PAGE > 0:
             episodes = episodes[:MAX_ITEMS_PER_PAGE]
 
-        for ep in episodes:
+        log(f"[PAGE {page}] Found {len(episodes)} episodes to process.")
+
+        for idx, ep in enumerate(episodes, start=1):
             series_name = ep["series_name"]
-            if series_name not in tmdb_cache:
+            tmdb_hit = series_name in tmdb_cache
+            if not tmdb_hit:
                 tmdb_cache[series_name] = fetch_tmdb_tv(series_name, TMDB_API_KEY)
             tmdb_info = tmdb_cache[series_name] or {}
+            tmdb_status = f"TMDB#{tmdb_info['tmdb_id']}" if tmdb_info.get("tmdb_id") else "TMDB:MISS"
+            if tmdb_hit:
+                tmdb_status += "(cache)"
 
             poster = ep["card_thumb"]
             post_id = None
@@ -492,6 +517,15 @@ def main():
                     "ajax_preview": None if download_links else ajax_preview,
                 }
                 upsert_episode(episode_payload)
+                total_episodes_saved += 1
+
+            total_links_found += len(download_links)
+            log(
+                f"  [{idx}/{len(episodes)}] P{page} | S{ep['season']:02d}E{ep['episode']:02d} | "
+                f"{series_name} ({ep['language']}) | {tmdb_status} | "
+                f"post_id={post_id or 'NONE'} | ajax={ajax_status or '-'} | links={len(download_links)} | "
+                f"saved_total={total_episodes_saved}"
+            )
 
             summary.append({
                 "page": page,
@@ -503,9 +537,11 @@ def main():
             })
 
         pages_processed += 1
+        log(f"=== [PAGE {page} DONE] pages_done={pages_processed} | saved={total_episodes_saved} | links={total_links_found} ===")
         page += 1
 
-    print(json.dumps({"total_processed": len(summary), "items": summary}, ensure_ascii=False, indent=2))
+    log(f"[SUMMARY] pages={pages_processed}, episodes={total_episodes_saved}, links={total_links_found}")
+    print(json.dumps({"total_processed": len(summary), "items": summary}, ensure_ascii=False, indent=2), flush=True)
 
 
 if __name__ == "__main__":
