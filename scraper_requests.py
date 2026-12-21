@@ -7,6 +7,7 @@ from bs4 import BeautifulSoup
 
 PAGE_URL = os.getenv("PAGE_URL", "https://y.cima4p.com/page/1/")
 MAX_ITEMS = int(os.getenv("MAX_ITEMS", "10"))
+TMDB_API_KEY = os.getenv("TMDB_API_KEY", "").strip()
 AJAX_URL = "https://y.cima4p.com/wp-content/themes/cima2026/admin-ajax.php"
 
 USER_AGENT = (
@@ -24,11 +25,37 @@ def detect_language(text: str) -> str:
     return "عربي"
 
 
+def extract_series_name(title: str) -> str:
+    name = title.strip()
+
+    # إزالة البادئات الشائعة
+    name = re.sub(r"^(?:مسلسل|انمي|أنمي|برنامج)\s+", "", name)
+
+    # قص أي شيء يبدأ من الحلقة / الموسم / اللغة / SxxExx
+    name = re.split(
+        r"\s+(?:الحلقة|حلقة|الموسم|موسم|مدبلج(?:ة)?|مترجم(?:ة)?|عربي(?:ة)?|[Ss]\d{1,2}\s*[Ee]\d{1,4})\b",
+        name,
+        maxsplit=1,
+    )[0]
+
+    # إزالة أرقام مكتوبة بالحروف لو فضلت في الآخر
+    name = re.sub(
+        r"\s+(?:الأولى|الثانية|الثالثة|الرابعة|الخامسة|السادسة|السابعة|الثامنة|التاسعة|العاشرة|الحادية عشر|الثانية عشر|الثالثة عشر|الرابعة عشر|الخامسة عشر|السادسة عشر|السابعة عشر)\s*$",
+        "",
+        name,
+    )
+
+    # إزالة رقم موسم مفرد في نهاية الاسم (مثل "بيت بابا 2" -> "بيت بابا")
+    name = re.sub(r"\s+\d{1,2}$", "", name)
+
+    return re.sub(r"\s+", " ", name).strip()
+
+
 def parse_season_episode(title: str, url: str):
     season = None
     episode = None
 
-    # أولاً من الرابط (غالباً أدق مثل s02e17 أو e377)
+    # من الرابط أولاً (مثل s02e17)
     m_slug = re.search(r"[sS](\d{1,2})[eE](\d{1,4})", url)
     if m_slug:
         season = int(m_slug.group(1))
@@ -40,7 +67,6 @@ def parse_season_episode(title: str, url: str):
         if m_title_s:
             season = int(m_title_s.group(1))
         else:
-            # مثال: "مسلسل بيت بابا 2 الحلقة 17"
             m_num_after_series = re.search(r"^.+?\s+(\d{1,2})\s+(?:الحلقة|حلقة)", title)
             if m_num_after_series:
                 season = int(m_num_after_series.group(1))
@@ -114,6 +140,7 @@ def collect_episodes(session: requests.Session, page_url: str):
         season, episode = parse_season_episode(title, href)
         items.append({
             "title": title,
+            "series_name": extract_series_name(title),
             "url": href,
             "season": season,
             "episode": episode,
@@ -150,6 +177,63 @@ def fetch_download_links(session: requests.Session, episode_url: str, post_id: s
     return r.status_code, links, r.text[:300]
 
 
+def fetch_tmdb_tv(series_name: str, api_key: str, season: int | None = None):
+    if not series_name or not api_key:
+        return None
+
+    base_url = "https://api.themoviedb.org/3"
+    queries = [
+        {"query": series_name, "language": "ar-EG"},
+        {"query": series_name, "language": "ar"},
+        {"query": series_name},
+    ]
+
+    best = None
+    for params in queries:
+        params["api_key"] = api_key
+        try:
+            r = requests.get(f"{base_url}/search/tv", params=params, timeout=15)
+            if not r.ok:
+                continue
+            results = r.json().get("results") or []
+            if results:
+                best = results[0]
+                break
+        except requests.RequestException:
+            continue
+
+    if not best:
+        return None
+
+    tv_id = best["id"]
+    details = {}
+    try:
+        r_det = requests.get(
+            f"{base_url}/tv/{tv_id}",
+            params={"api_key": api_key, "language": "ar-EG"},
+            timeout=15,
+        )
+        if r_det.ok:
+            details = r_det.json()
+    except requests.RequestException:
+        pass
+
+    poster_path = details.get("poster_path") or best.get("poster_path")
+    backdrop_path = details.get("backdrop_path") or best.get("backdrop_path")
+
+    return {
+        "tmdb_id": tv_id,
+        "name": details.get("name") or best.get("name"),
+        "original_name": details.get("original_name") or best.get("original_name"),
+        "first_air_date": details.get("first_air_date"),
+        "vote_average": details.get("vote_average"),
+        "overview": details.get("overview"),
+        "poster_url": f"https://image.tmdb.org/t/p/w500{poster_path}" if poster_path else None,
+        "backdrop_url": f"https://image.tmdb.org/t/p/w1280{backdrop_path}" if backdrop_path else None,
+        "season_requested": season,
+    }
+
+
 def main():
     session = requests.Session()
     session.headers.update({
@@ -158,31 +242,4 @@ def main():
     })
 
     episodes = collect_episodes(session, PAGE_URL)
-    if MAX_ITEMS > 0:
-        episodes = episodes[:MAX_ITEMS]
-
-    results = []
-    for ep in episodes:
-        entry = {**ep, "post_id": None, "poster": ep["card_thumb"], "download_links": [], "ajax_status": None}
-        try:
-            r_ep = session.get(ep["url"], timeout=25)
-            entry["poster"] = extract_poster(r_ep.text, ep["url"], ep["card_thumb"])
-            post_id = extract_post_id(r_ep.text)
-            entry["post_id"] = post_id
-
-            if post_id:
-                status, links, preview = fetch_download_links(session, ep["url"], post_id)
-                entry["ajax_status"] = status
-                entry["download_links"] = links
-                if not links:
-                    entry["ajax_preview"] = preview
-        except Exception as e:
-            entry["error"] = str(e)
-
-        results.append(entry)
-
-    print(json.dumps(results, ensure_ascii=False, indent=2))
-
-
-if __name__ == "__main__":
-    main()
+    if MAX_ITEMS >
