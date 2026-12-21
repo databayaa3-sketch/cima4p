@@ -2,11 +2,18 @@ import json
 import os
 import re
 from urllib.parse import urljoin
+import requests
 from bs4 import BeautifulSoup
-from playwright.sync_api import sync_playwright
 
 PAGE_URL = os.getenv("PAGE_URL", "https://y.cima4p.com/page/1/")
 MAX_ITEMS = int(os.getenv("MAX_ITEMS", "10"))
+AJAX_URL = "https://y.cima4p.com/wp-content/themes/cima2026/admin-ajax.php"
+
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
 
 
 def detect_language(text: str) -> str:
@@ -14,35 +21,60 @@ def detect_language(text: str) -> str:
         return "مدبلج"
     if "مترجم" in text:
         return "مترجم"
-    if "عربي" in text or "بالعربية" in text:
-        return "عربي"
-    return "غير محدد"
+    return "عربي"
 
 
-def parse_season_episode(title: str):
+def parse_season_episode(title: str, url: str):
     season = None
     episode = None
 
-    # S02E17 أو s2e5
-    m = re.search(r"[Ss](\d{1,2})\s*[Ee](\d{1,3})", title)
-    if m:
-        season = int(m.group(1))
-        episode = int(m.group(2))
+    # أولاً من الرابط (غالباً أدق مثل s02e17 أو e377)
+    m_slug = re.search(r"[sS](\d{1,2})[eE](\d{1,4})", url)
+    if m_slug:
+        season = int(m_slug.group(1))
+        episode = int(m_slug.group(2))
 
+    # من العنوان لو الموسم لسه غير معروف
     if season is None:
-        m_s = re.search(r"(?:الموسم|موسم)\s*(\d{1,2})", title)
-        if m_s:
-            season = int(m_s.group(1))
+        m_title_s = re.search(r"(?:الموسم|موسم)\s*(\d{1,2})", title)
+        if m_title_s:
+            season = int(m_title_s.group(1))
+        else:
+            # مثال: "مسلسل بيت بابا 2 الحلقة 17"
+            m_num_after_series = re.search(r"^.+?\s+(\d{1,2})\s+(?:الحلقة|حلقة)", title)
+            if m_num_after_series:
+                season = int(m_num_after_series.group(1))
 
     if episode is None:
-        m_e = re.search(r"(?:الحلقة|حلقة)\s*(\d{1,3})", title)
-        if m_e:
-            episode = int(m_e.group(1))
+        m_ep = re.search(r"(?:الحلقة|حلقة)\s*(\d{1,4})", title)
+        if m_ep:
+            episode = int(m_ep.group(1))
+
+    if episode is None:
+        m_url_ep = re.search(r"(?:ep[-_]?|e)(\d{1,4})(?:/|$)", url, re.I)
+        if m_url_ep:
+            episode = int(m_url_ep.group(1))
+
+    if season is None:
+        season = 1
 
     return season, episode
 
 
-def extract_poster_url(html: str, base_url: str):
+def extract_post_id(html: str):
+    patterns = [
+        r"var\s+post_id\s*=\s*['\"]?(\d+)['\"]?",
+        r"post_id\s*[:=]\s*['\"]?(\d+)['\"]?",
+        r"data-post-id=['\"](\d+)['\"]",
+    ]
+    for pat in patterns:
+        m = re.search(pat, html)
+        if m:
+            return m.group(1)
+    return None
+
+
+def extract_poster(html: str, base_url: str, fallback: str | None):
     soup = BeautifulSoup(html, "html.parser")
     poster_el = soup.select_one(".player-poster")
     if poster_el:
@@ -50,155 +82,106 @@ def extract_poster_url(html: str, base_url: str):
         m = re.search(r"background-image\s*:\s*url\((['\"]?)(.*?)\1\)", style, re.I)
         if m and m.group(2):
             return urljoin(base_url, m.group(2).strip())
-
-        img = poster_el.find("img")
-        if img and img.get("src"):
-            return urljoin(base_url, img["src"].strip())
-    return None
+    return fallback
 
 
-def collect_episode_cards(page, base_url: str):
-    cards = page.evaluate(
-        """() => {
-            const selectors = [
-                'article a[href*="/video/"]',
-                '.video-card a[href]',
-                '.movie-card a[href]',
-                '.post a[href*="/video/"]',
-                'a[href*="/video/"]'
-            ];
-            const seen = new Set();
-            const items = [];
-            for (const sel of selectors) {
-                for (const a of document.querySelectorAll(sel)) {
-                    const href = a.href;
-                    if (!href || !href.includes('/video/') || seen.has(href)) continue;
-                    seen.add(href);
-                    const container = a.closest('article, .card, .item, .box, .post, li') || a;
-                    const text = (container.innerText || a.innerText || '').trim();
-                    const title = (a.getAttribute('title') || a.innerText || text.split('\\n')[0] || '').trim();
-                    const img = container.querySelector('img');
-                    const thumb = img ? (img.dataset.src || img.src || '') : '';
-                    items.push({ url: href, title, text, thumb });
-                }
-            }
-            return items;
-        }"""
-    )
-    normalized = []
-    for c in cards:
-        url = urljoin(base_url, c["url"])
-        full_text = f"{c.get('title', '')} {c.get('text', '')}".strip()
-        season, episode = parse_season_episode(full_text)
-        normalized.append({
-            "title": c.get("title") or url,
-            "url": url,
+def collect_episodes(session: requests.Session, page_url: str):
+    r = session.get(page_url, timeout=25)
+    r.raise_for_status()
+    soup = BeautifulSoup(r.text, "html.parser")
+
+    seen = set()
+    items = []
+    for a in soup.select('a[href*="/video/"]'):
+        href = urljoin(page_url, a.get("href", "").strip())
+        if "/video/" not in href or href in seen:
+            continue
+        seen.add(href)
+
+        container = a.find_parent(["article", "div", "li"]) or a
+        title = (a.get("title") or a.get_text(" ", strip=True) or "").strip()
+        if not title:
+            continue
+
+        img = container.find("img")
+        thumb = None
+        if img:
+            thumb = img.get("data-src") or img.get("src")
+            if thumb:
+                thumb = urljoin(page_url, thumb.strip())
+
+        full_text = f"{title} {container.get_text(' ', strip=True)}"
+        season, episode = parse_season_episode(title, href)
+        items.append({
+            "title": title,
+            "url": href,
             "season": season,
             "episode": episode,
             "language": detect_language(full_text),
-            "card_thumb": c.get("thumb") or None,
+            "card_thumb": thumb,
         })
-    return normalized
+    return items
 
 
-def scrape_episode(page, item: dict):
-    captured_ajax = []
-
-    def on_response(response):
-        if "mwp_generate_video_download_link" in response.url:
-            try:
-                body = response.text()
-            except Exception:
-                body = ""
-            captured_ajax.append({
-                "url": response.url,
-                "status": response.status,
-                "body": body,
+def fetch_download_links(session: requests.Session, episode_url: str, post_id: str):
+    params = {
+        "action": "mwp_generate_video_download_link",
+        "post_id": post_id,
+        "video_id": "null",
+        "video_url": "null",
+        "video_source": "custom",
+    }
+    headers = {
+        "Accept": "text/html, */*; q=0.01",
+        "Accept-Language": "en-US,en;q=0.5",
+        "X-Requested-With": "XMLHttpRequest",
+        "Referer": episode_url,
+    }
+    r = session.get(AJAX_URL, params=params, headers=headers, timeout=25)
+    soup = BeautifulSoup(r.text, "html.parser")
+    links = []
+    for a in soup.select(".generated-links a[href], .downlink a[href], a[href]"):
+        href = a.get("href", "").strip()
+        if href and href != "#":
+            links.append({
+                "label": a.get_text(" ", strip=True) or "Download",
+                "href": href,
             })
-
-    page.on("response", on_response)
-    try:
-        page.goto(item["url"], wait_until="domcontentloaded", timeout=40000)
-        page.wait_for_timeout(1500)
-
-        html = page.content()
-        poster = extract_poster_url(html, item["url"])
-        if poster:
-            item["poster"] = poster
-        elif item.get("card_thumb"):
-            item["poster"] = item["card_thumb"]
-
-        # محاولة الضغط على زر التحميل
-        btn = page.locator(".download-el").first
-        download_links = []
-        if btn.count() > 0:
-            btn.scroll_into_view_if_needed()
-            btn.click(timeout=10000)
-            page.wait_for_timeout(2500)
-
-            # استخراج الروابط من الـ DOM بعد الكليك
-            dom_links = page.evaluate(
-                """() => Array.from(document.querySelectorAll('.generated-links a[href], .downlink a[href]'))
-                    .map(a => ({ label: (a.innerText || '').trim(), href: a.href }))"""
-            )
-            download_links.extend(dom_links)
-
-            # استخراج الروابط من رد AJAX الملتقط لو لم تظهر في DOM
-            for ajax in captured_ajax:
-                soup = BeautifulSoup(ajax["body"], "html.parser")
-                for a in soup.find_all("a", href=True):
-                    entry = {"label": a.get_text(strip=True), "href": a["href"]}
-                    if entry not in download_links:
-                        download_links.append(entry)
-
-        item["download_links"] = download_links
-        item["ajax_responses"] = captured_ajax
-        item["status"] = "ok" if download_links else "no_links"
-    except Exception as e:
-        item["status"] = "error"
-        item["error"] = str(e)
-    finally:
-        page.remove_listener("response", on_response)
-
-    return item
+    return r.status_code, links, r.text[:300]
 
 
 def main():
+    session = requests.Session()
+    session.headers.update({
+        "User-Agent": USER_AGENT,
+        "Accept-Language": "en-US,en;q=0.5",
+    })
+
+    episodes = collect_episodes(session, PAGE_URL)
+    if MAX_ITEMS > 0:
+        episodes = episodes[:MAX_ITEMS]
+
     results = []
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        context = browser.new_context(
-            user_agent=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/131.0.0.0 Safari/537.36"
-            ),
-            locale="ar-EG",
-        )
-        page = context.new_page()
+    for ep in episodes:
+        entry = {**ep, "post_id": None, "poster": ep["card_thumb"], "download_links": [], "ajax_status": None}
+        try:
+            r_ep = session.get(ep["url"], timeout=25)
+            entry["poster"] = extract_poster(r_ep.text, ep["url"], ep["card_thumb"])
+            post_id = extract_post_id(r_ep.text)
+            entry["post_id"] = post_id
 
-        print(f"[1] Opening catalog: {PAGE_URL}")
-        page.goto(PAGE_URL, wait_until="domcontentloaded", timeout=40000)
-        page.wait_for_timeout(2000)
+            if post_id:
+                status, links, preview = fetch_download_links(session, ep["url"], post_id)
+                entry["ajax_status"] = status
+                entry["download_links"] = links
+                if not links:
+                    entry["ajax_preview"] = preview
+        except Exception as e:
+            entry["error"] = str(e)
 
-        episodes = collect_episode_cards(page, PAGE_URL)
-        print(f"[2] Found {len(episodes)} episode links.")
+        results.append(entry)
 
-        if MAX_ITEMS > 0:
-            episodes = episodes[:MAX_ITEMS]
-
-        for idx, ep in enumerate(episodes, start=1):
-            print(f"[{idx}/{len(episodes)}] {ep['title']} -> {ep['url']}")
-            data = scrape_episode(page, ep)
-            print(f"    status={data['status']} | links={len(data.get('download_links', []))}")
-            results.append(data)
-
-        browser.close()
-
-    with open("output.json", "w", encoding="utf-8") as f:
-        json.dump(results, f, ensure_ascii=False, indent=2)
-
-    print(f"[DONE] Saved {len(results)} items to output.json")
+    print(json.dumps(results, ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":
