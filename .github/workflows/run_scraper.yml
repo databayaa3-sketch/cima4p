@@ -1,20 +1,21 @@
-name: Test cima4p ajax
+name: Scrape cima4p page 1 (Playwright)
 
 on:
   workflow_dispatch:
     inputs:
-      episode_url:
-        description: "Episode page URL"
+      page_url:
+        description: "Catalog page URL"
         required: true
-        default: "https://y.cima4p.com/video/byt-baba-s02e17/"
-      post_id:
-        description: "WordPress post_id"
+        default: "https://y.cima4p.com/page/1/"
+      max_items:
+        description: "Max episodes to process (0 = all)"
         required: true
-        default: "252901"
+        default: "10"
 
 jobs:
-  probe:
+  scrape:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout repo
         uses: actions/checkout@v4
@@ -24,11 +25,21 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install dependencies
-        run: pip install requests beautifulsoup4
+      - name: Install Python deps
+        run: pip install playwright beautifulsoup4
 
-      - name: Run scraper
+      - name: Install Chromium
+        run: playwright install --with-deps chromium
+
+      - name: Run Playwright scraper
         env:
-          EPISODE_URL: ${{ github.event.inputs.episode_url }}
-          POST_ID: ${{ github.event.inputs.post_id }}
-        run: python scraper.py
+          PAGE_URL: ${{ github.event.inputs.page_url }}
+          MAX_ITEMS: ${{ github.event.inputs.max_items }}
+        run: python scraper_pw.py
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cima4p-page1-results
+          path: output.json
