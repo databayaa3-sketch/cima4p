@@ -242,4 +242,45 @@ def main():
     })
 
     episodes = collect_episodes(session, PAGE_URL)
-    if MAX_ITEMS >
+    if MAX_ITEMS > 0:
+        episodes = episodes[:MAX_ITEMS]
+
+    tmdb_cache: dict[str, dict | None] = {}
+    results = []
+
+    for ep in episodes:
+        series_name = ep["series_name"]
+        if series_name not in tmdb_cache:
+            tmdb_cache[series_name] = fetch_tmdb_tv(series_name, TMDB_API_KEY, ep["season"])
+
+        entry = {
+            **ep,
+            "post_id": None,
+            "poster": ep["card_thumb"],
+            "download_links": [],
+            "ajax_status": None,
+            "tmdb": tmdb_cache[series_name],
+        }
+
+        try:
+            r_ep = session.get(ep["url"], timeout=25)
+            entry["poster"] = extract_poster(r_ep.text, ep["url"], ep["card_thumb"])
+            post_id = extract_post_id(r_ep.text)
+            entry["post_id"] = post_id
+
+            if post_id:
+                status, links, preview = fetch_download_links(session, ep["url"], post_id)
+                entry["ajax_status"] = status
+                entry["download_links"] = links
+                if not links:
+                    entry["ajax_preview"] = preview
+        except Exception as e:
+            entry["error"] = str(e)
+
+        results.append(entry)
+
+    print(json.dumps(results, ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    main()
