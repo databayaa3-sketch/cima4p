@@ -1,7 +1,7 @@
 import json
 import os
 import re
-from urllib.parse import urljoin
+from urllib.parse import quote, urljoin
 import requests
 from bs4 import BeautifulSoup
 
@@ -28,9 +28,9 @@ def log(msg: str):
 
 
 def detect_language(text: str) -> str:
-    if "مدبلج" in text:
+    if re.search(r"مدبلج(?:ة)?", text):
         return "مدبلج"
-    if "مترجم" in text:
+    if re.search(r"مترجم(?:ة)?", text):
         return "مترجم"
     return "عربي"
 
@@ -360,12 +360,12 @@ def fetch_tmdb_tv(series_name: str, api_key: str):
     }
 
 
-def sb_headers():
+def sb_headers(prefer: str = "return=representation,resolution=merge-duplicates"):
     return {
         "apikey": SUPABASE_KEY,
         "Authorization": f"Bearer {SUPABASE_KEY}",
         "Content-Type": "application/json",
-        "Prefer": "return=representation,resolution=merge-duplicates",
+        "Prefer": prefer,
     }
 
 
@@ -388,7 +388,7 @@ def upsert_series(payload: dict) -> int | None:
     if parsed:
         r_get = requests.get(
             f"{SUPABASE_URL}/rest/v1/series",
-            headers=sb_headers(),
+            headers=sb_headers("return=representation"),
             params={"parsed_title": f"eq.{parsed}", "select": "id", "limit": 1},
             timeout=20,
         )
@@ -396,7 +396,7 @@ def upsert_series(payload: dict) -> int | None:
             series_id = r_get.json()[0]["id"]
             requests.patch(
                 f"{SUPABASE_URL}/rest/v1/series?id=eq.{series_id}",
-                headers=sb_headers(),
+                headers=sb_headers("return=minimal"),
                 json=payload,
                 timeout=20,
             )
@@ -418,14 +418,37 @@ def upsert_series(payload: dict) -> int | None:
 def upsert_episode(payload: dict):
     if not SUPABASE_URL or not SUPABASE_KEY:
         return
+
     r = requests.post(
         f"{SUPABASE_URL}/rest/v1/episodes?on_conflict=source_url",
         headers=sb_headers(),
         json=payload,
         timeout=20,
     )
-    if not r.ok:
-        log(f"[WARN] episode upsert failed: {r.status_code} {r.text[:200]}")
+    if r.ok:
+        return
+
+    # لو فشل بسبب تعارض (series_id, season_number, episode_number, language) نحدّث السجل القائم
+    if r.status_code == 409 or "duplicate key" in r.text.lower():
+        lang_encoded = quote(str(payload.get("language") or "عربي"))
+        query = (
+            f"series_id=eq.{payload['series_id']}"
+            f"&season_number=eq.{payload['season_number']}"
+            f"&episode_number=eq.{payload['episode_number']}"
+            f"&language=eq.{lang_encoded}"
+        )
+        r_patch = requests.patch(
+            f"{SUPABASE_URL}/rest/v1/episodes?{query}",
+            headers=sb_headers("return=minimal"),
+            json=payload,
+            timeout=20,
+        )
+        if r_patch.ok:
+            return
+        log(f"[WARN] episode patch failed: {r_patch.status_code} {r_patch.text[:200]}")
+        return
+
+    log(f"[WARN] episode upsert failed: {r.status_code} {r.text[:200]}")
 
 
 def main():
@@ -469,7 +492,8 @@ def main():
             if not tmdb_hit:
                 tmdb_cache[series_name] = fetch_tmdb_tv(series_name, TMDB_API_KEY)
             tmdb_info = tmdb_cache[series_name] or {}
-            tmdb_status = f"TMDB#{tmdb_info['tmdb_id']}" if tmdb_info.get("tmdb_id") else "TMDB:MISS"
+            tmdb_id = tmdb_info.get("tmdb_id")
+            tmdb_status = f"TMDB#{tmdb_id}" if tmdb_id else "TMDB:MISS"
             if tmdb_hit:
                 tmdb_status += "(cache)"
 
@@ -498,9 +522,10 @@ def main():
                 **tmdb_info,
             }
 
-            if series_name not in series_id_cache:
-                series_id_cache[series_name] = upsert_series(series_payload)
-            series_id = series_id_cache[series_name]
+            cache_key = f"{tmdb_id or 'none'}::{series_name}"
+            if cache_key not in series_id_cache:
+                series_id_cache[cache_key] = upsert_series(series_payload)
+            series_id = series_id_cache[cache_key]
 
             if series_id is not None:
                 episode_payload = {
@@ -533,6 +558,7 @@ def main():
                 "series_id": series_id,
                 "season": ep["season"],
                 "episode": ep["episode"],
+                "language": ep["language"],
                 "links_count": len(download_links),
             })
 
