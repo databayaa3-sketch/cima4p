@@ -14,6 +14,15 @@ TMDB_API_KEY = os.getenv("TMDB_API_KEY", "").strip()
 SUPABASE_URL = os.getenv("SUPABASE_URL", "").strip().rstrip("/")
 SUPABASE_KEY = os.getenv("SUPABASE_SERVICE_ROLE_KEY", "").strip()
 
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+WATCH_BASE_URL = os.getenv("WATCH_BASE_URL", "").strip().rstrip("/")
+NOTIFY_NEW_EPISODES = os.getenv("NOTIFY_NEW_EPISODES", "1").strip().lower() not in (
+    "0",
+    "false",
+    "no",
+    "off",
+)
+
 AJAX_URL = "https://y.cima4p.com/wp-content/themes/cima2026/admin-ajax.php"
 
 USER_AGENT = (
@@ -373,8 +382,26 @@ def upsert_series(payload: dict) -> int | None:
     if not SUPABASE_URL or not SUPABASE_KEY:
         return None
 
+    patch_payload = {k: v for k, v in payload.items() if k != "section_type"}
     tmdb_id = payload.get("tmdb_id")
+
     if tmdb_id:
+        r_get = requests.get(
+            f"{SUPABASE_URL}/rest/v1/series",
+            headers=sb_headers("return=representation"),
+            params={"tmdb_id": f"eq.{tmdb_id}", "select": "id", "limit": 1},
+            timeout=20,
+        )
+        if r_get.ok and r_get.json():
+            series_id = r_get.json()[0]["id"]
+            requests.patch(
+                f"{SUPABASE_URL}/rest/v1/series?id=eq.{series_id}",
+                headers=sb_headers("return=minimal"),
+                json=patch_payload,
+                timeout=20,
+            )
+            return series_id
+
         r = requests.post(
             f"{SUPABASE_URL}/rest/v1/series?on_conflict=tmdb_id",
             headers=sb_headers(),
@@ -397,7 +424,7 @@ def upsert_series(payload: dict) -> int | None:
             requests.patch(
                 f"{SUPABASE_URL}/rest/v1/series?id=eq.{series_id}",
                 headers=sb_headers("return=minimal"),
-                json=payload,
+                json=patch_payload,
                 timeout=20,
             )
             return series_id
@@ -415,9 +442,25 @@ def upsert_series(payload: dict) -> int | None:
     return None
 
 
-def upsert_episode(payload: dict):
+def upsert_episode(payload: dict) -> bool:
     if not SUPABASE_URL or not SUPABASE_KEY:
-        return
+        return False
+
+    lang_val = str(payload.get("language") or "عربي")
+    exists_resp = requests.get(
+        f"{SUPABASE_URL}/rest/v1/episodes",
+        headers=sb_headers("return=representation"),
+        params={
+            "series_id": f"eq.{payload['series_id']}",
+            "season_number": f"eq.{payload['season_number']}",
+            "episode_number": f"eq.{payload['episode_number']}",
+            "language": f"eq.{lang_val}",
+            "select": "id",
+            "limit": 1,
+        },
+        timeout=20,
+    )
+    already_exists = exists_resp.ok and bool(exists_resp.json())
 
     r = requests.post(
         f"{SUPABASE_URL}/rest/v1/episodes?on_conflict=source_url",
@@ -426,11 +469,10 @@ def upsert_episode(payload: dict):
         timeout=20,
     )
     if r.ok:
-        return
+        return not already_exists
 
-    # لو فشل بسبب تعارض (series_id, season_number, episode_number, language) نحدّث السجل القائم
     if r.status_code == 409 or "duplicate key" in r.text.lower():
-        lang_encoded = quote(str(payload.get("language") or "عربي"))
+        lang_encoded = quote(lang_val)
         query = (
             f"series_id=eq.{payload['series_id']}"
             f"&season_number=eq.{payload['season_number']}"
@@ -443,12 +485,86 @@ def upsert_episode(payload: dict):
             json=payload,
             timeout=20,
         )
-        if r_patch.ok:
-            return
-        log(f"[WARN] episode patch failed: {r_patch.status_code} {r_patch.text[:200]}")
-        return
+        if not r_patch.ok:
+            log(f"[WARN] episode patch failed: {r_patch.status_code} {r_patch.text[:200]}")
+        return False
 
     log(f"[WARN] episode upsert failed: {r.status_code} {r.text[:200]}")
+    return False
+
+
+def notify_drama_subscribers(
+    series_id: int,
+    series_title: str,
+    season: int,
+    episode: int,
+    lang: str,
+    source_url: str,
+):
+    if not NOTIFY_NEW_EPISODES or not BOT_TOKEN or not SUPABASE_URL or not SUPABASE_KEY:
+        return
+
+    subs = []
+    for tbl, params in (
+        ("drama_subscriptions", {"select": "chat_id", "series_id": f"eq.{series_id}", "limit": 1000}),
+        (
+            "bot_subscriptions",
+            {
+                "select": "chat_id",
+                "media_type": "eq.drama_series",
+                "media_key": f"eq.{series_id}",
+                "limit": 1000,
+            },
+        ),
+    ):
+        try:
+            r = requests.get(
+                f"{SUPABASE_URL}/rest/v1/{tbl}",
+                headers=sb_headers("return=representation"),
+                params=params,
+                timeout=15,
+            )
+            if r.ok and isinstance(r.json(), list) and r.json():
+                subs = r.json()
+                break
+        except requests.RequestException:
+            continue
+
+    chat_ids = list({int(x["chat_id"]) for x in subs if x.get("chat_id")})
+    if not chat_ids:
+        return
+
+    watch_link = (
+        f"{WATCH_BASE_URL}/watch.html?type=drama_series&id={series_id}"
+        if WATCH_BASE_URL
+        else source_url
+    )
+    text = (
+        f"🔔 <b>حلقة جديدة!</b>\n"
+        f"📺 المسلسل: <b>{series_title}</b>\n"
+        f"🎞 الموسم {season} — الحلقة {episode} ({lang})\n"
+        f'▶️ <a href="{watch_link}">مشاهدة الآن</a>'
+    )
+
+    tg_url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+    sent = 0
+    for cid in chat_ids:
+        try:
+            resp = requests.post(
+                tg_url,
+                json={
+                    "chat_id": cid,
+                    "text": text,
+                    "parse_mode": "HTML",
+                    "disable_web_page_preview": False,
+                },
+                timeout=15,
+            )
+            if resp.ok and resp.json().get("ok"):
+                sent += 1
+        except requests.RequestException:
+            continue
+    log(f"  [NOTIFY] series_id={series_id} S{season:02d}E{episode:02d} -> sent={sent}/{len(chat_ids)}")
 
 
 def main():
@@ -465,6 +581,7 @@ def main():
     page = START_PAGE
     pages_processed = 0
     total_episodes_saved = 0
+    total_new_episodes = 0
     total_links_found = 0
 
     while True:
@@ -527,6 +644,7 @@ def main():
                 series_id_cache[cache_key] = upsert_series(series_payload)
             series_id = series_id_cache[cache_key]
 
+            is_new = False
             if series_id is not None:
                 episode_payload = {
                     "series_id": series_id,
@@ -541,15 +659,30 @@ def main():
                     "ajax_status": ajax_status,
                     "ajax_preview": None if download_links else ajax_preview,
                 }
-                upsert_episode(episode_payload)
+                is_new = upsert_episode(episode_payload)
                 total_episodes_saved += 1
+                if is_new:
+                    total_new_episodes += 1
+                    display_title = (
+                        tmdb_info.get("title_ar")
+                        or tmdb_info.get("title_en")
+                        or series_name
+                    )
+                    notify_drama_subscribers(
+                        series_id=series_id,
+                        series_title=display_title,
+                        season=ep["season"],
+                        episode=ep["episode"],
+                        lang=ep["language"],
+                        source_url=ep["url"],
+                    )
 
             total_links_found += len(download_links)
             log(
                 f"  [{idx}/{len(episodes)}] P{page} | S{ep['season']:02d}E{ep['episode']:02d} | "
                 f"{series_name} ({ep['language']}) | {tmdb_status} | "
                 f"post_id={post_id or 'NONE'} | ajax={ajax_status or '-'} | links={len(download_links)} | "
-                f"saved_total={total_episodes_saved}"
+                f"new={int(is_new)} | saved_total={total_episodes_saved}"
             )
 
             summary.append({
@@ -559,14 +692,21 @@ def main():
                 "season": ep["season"],
                 "episode": ep["episode"],
                 "language": ep["language"],
+                "is_new": is_new,
                 "links_count": len(download_links),
             })
 
         pages_processed += 1
-        log(f"=== [PAGE {page} DONE] pages_done={pages_processed} | saved={total_episodes_saved} | links={total_links_found} ===")
+        log(
+            f"=== [PAGE {page} DONE] pages_done={pages_processed} | "
+            f"new={total_new_episodes} | saved={total_episodes_saved} | links={total_links_found} ==="
+        )
         page += 1
 
-    log(f"[SUMMARY] pages={pages_processed}, episodes={total_episodes_saved}, links={total_links_found}")
+    log(
+        f"[SUMMARY] pages={pages_processed}, new_episodes={total_new_episodes}, "
+        f"episodes={total_episodes_saved}, links={total_links_found}"
+    )
     print(json.dumps({"total_processed": len(summary), "items": summary}, ensure_ascii=False, indent=2), flush=True)
 
 
