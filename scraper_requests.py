@@ -1,7 +1,7 @@
 import json
 import os
 import re
-from urllib.parse import quote, urljoin
+from urllib.parse import urljoin
 import requests
 from bs4 import BeautifulSoup
 
@@ -442,12 +442,39 @@ def upsert_series(payload: dict) -> int | None:
     return None
 
 
-def upsert_episode(payload: dict) -> bool:
+def _normalize_links(links) -> str:
+    if isinstance(links, str):
+        try:
+            links = json.loads(links)
+        except Exception:
+            return links.strip()
+    if not isinstance(links, list):
+        return "[]"
+    cleaned = [
+        {
+            "label": str((x or {}).get("label") or "").strip(),
+            "href": str((x or {}).get("href") or "").strip(),
+        }
+        for x in links
+        if isinstance(x, dict) and (x.get("href") or x.get("label"))
+    ]
+    return json.dumps(cleaned, ensure_ascii=False, sort_keys=True)
+
+
+def upsert_episode(payload: dict) -> tuple[bool, bool]:
+    """
+    يرجع (is_new, links_updated):
+    - is_new: True لو الحلقة أُضيفت لأول مرة
+    - links_updated: True لو كانت موجودة وتم تحديث روابط التحميل/المشاهدة فقط
+    """
     if not SUPABASE_URL or not SUPABASE_KEY:
-        return False
+        return False, False
 
     lang_val = str(payload.get("language") or "عربي")
-    exists_resp = requests.get(
+    existing_row = None
+
+    # 1) ابحث أولاً بنفس المسلسل + الموسم + الحلقة + اللغة
+    r_get = requests.get(
         f"{SUPABASE_URL}/rest/v1/episodes",
         headers=sb_headers("return=representation"),
         params={
@@ -455,42 +482,71 @@ def upsert_episode(payload: dict) -> bool:
             "season_number": f"eq.{payload['season_number']}",
             "episode_number": f"eq.{payload['episode_number']}",
             "language": f"eq.{lang_val}",
-            "select": "id",
+            "select": "id,download_links,source_url,wp_post_id",
             "limit": 1,
         },
         timeout=20,
     )
-    already_exists = exists_resp.ok and bool(exists_resp.json())
+    if r_get.ok and isinstance(r_get.json(), list) and r_get.json():
+        existing_row = r_get.json()[0]
 
-    r = requests.post(
-        f"{SUPABASE_URL}/rest/v1/episodes?on_conflict=source_url",
+    # 2) احتياطي: لو لم توجد بالتركيبة السابقة، ابحث بـ source_url
+    if not existing_row and payload.get("source_url"):
+        r_src = requests.get(
+            f"{SUPABASE_URL}/rest/v1/episodes",
+            headers=sb_headers("return=representation"),
+            params={
+                "source_url": f"eq.{payload['source_url']}",
+                "select": "id,download_links,source_url,wp_post_id",
+                "limit": 1,
+            },
+            timeout=20,
+        )
+        if r_src.ok and isinstance(r_src.json(), list) and r_src.json():
+            existing_row = r_src.json()[0]
+
+    # لو الحلقة موجودة: قارن الروابط فقط وعدّل حقول التحميل/المشاهدة عند وجود تغيير
+    if existing_row:
+        ep_id = existing_row["id"]
+        old_links_norm = _normalize_links(existing_row.get("download_links"))
+        new_links_norm = _normalize_links(payload.get("download_links"))
+        links_changed = old_links_norm != new_links_norm
+
+        if not links_changed:
+            return False, False
+
+        patch_fields = {
+            "download_links": payload.get("download_links") or [],
+            "ajax_status": payload.get("ajax_status"),
+            "ajax_preview": payload.get("ajax_preview"),
+            "wp_post_id": payload.get("wp_post_id"),
+        }
+        if payload.get("source_url") and payload.get("source_url") != existing_row.get("source_url"):
+            patch_fields["source_url"] = payload["source_url"]
+
+        r_patch = requests.patch(
+            f"{SUPABASE_URL}/rest/v1/episodes?id=eq.{ep_id}",
+            headers=sb_headers("return=minimal"),
+            json=patch_fields,
+            timeout=20,
+        )
+        if r_patch.ok:
+            return False, True
+        log(f"[WARN] episode links patch failed (#{ep_id}): {r_patch.status_code} {r_patch.text[:200]}")
+        return False, False
+
+    # لو الحلقة جديدة تماماً: أضفها مرة واحدة
+    r_ins = requests.post(
+        f"{SUPABASE_URL}/rest/v1/episodes",
         headers=sb_headers(),
         json=payload,
         timeout=20,
     )
-    if r.ok:
-        return not already_exists
+    if r_ins.ok:
+        return True, False
 
-    if r.status_code == 409 or "duplicate key" in r.text.lower():
-        lang_encoded = quote(lang_val)
-        query = (
-            f"series_id=eq.{payload['series_id']}"
-            f"&season_number=eq.{payload['season_number']}"
-            f"&episode_number=eq.{payload['episode_number']}"
-            f"&language=eq.{lang_encoded}"
-        )
-        r_patch = requests.patch(
-            f"{SUPABASE_URL}/rest/v1/episodes?{query}",
-            headers=sb_headers("return=minimal"),
-            json=payload,
-            timeout=20,
-        )
-        if not r_patch.ok:
-            log(f"[WARN] episode patch failed: {r_patch.status_code} {r_patch.text[:200]}")
-        return False
-
-    log(f"[WARN] episode upsert failed: {r.status_code} {r.text[:200]}")
-    return False
+    log(f"[WARN] episode insert failed: {r_ins.status_code} {r_ins.text[:200]}")
+    return False, False
 
 
 def notify_drama_subscribers(
@@ -582,6 +638,7 @@ def main():
     pages_processed = 0
     total_episodes_saved = 0
     total_new_episodes = 0
+    total_updated_episodes = 0
     total_links_found = 0
 
     while True:
@@ -645,6 +702,7 @@ def main():
             series_id = series_id_cache[cache_key]
 
             is_new = False
+            links_updated = False
             if series_id is not None:
                 episode_payload = {
                     "series_id": series_id,
@@ -659,8 +717,11 @@ def main():
                     "ajax_status": ajax_status,
                     "ajax_preview": None if download_links else ajax_preview,
                 }
-                is_new = upsert_episode(episode_payload)
-                total_episodes_saved += 1
+                is_new, links_updated = upsert_episode(episode_payload)
+                if is_new or links_updated:
+                    total_episodes_saved += 1
+                if links_updated:
+                    total_updated_episodes += 1
                 if is_new:
                     total_new_episodes += 1
                     display_title = (
@@ -682,7 +743,7 @@ def main():
                 f"  [{idx}/{len(episodes)}] P{page} | S{ep['season']:02d}E{ep['episode']:02d} | "
                 f"{series_name} ({ep['language']}) | {tmdb_status} | "
                 f"post_id={post_id or 'NONE'} | ajax={ajax_status or '-'} | links={len(download_links)} | "
-                f"new={int(is_new)} | saved_total={total_episodes_saved}"
+                f"new={int(is_new)} | upd={int(links_updated)} | saved_total={total_episodes_saved}"
             )
 
             summary.append({
@@ -693,19 +754,21 @@ def main():
                 "episode": ep["episode"],
                 "language": ep["language"],
                 "is_new": is_new,
+                "links_updated": links_updated,
                 "links_count": len(download_links),
             })
 
         pages_processed += 1
         log(
             f"=== [PAGE {page} DONE] pages_done={pages_processed} | "
-            f"new={total_new_episodes} | saved={total_episodes_saved} | links={total_links_found} ==="
+            f"new={total_new_episodes} | updated={total_updated_episodes} | "
+            f"saved={total_episodes_saved} | links={total_links_found} ==="
         )
         page += 1
 
     log(
         f"[SUMMARY] pages={pages_processed}, new_episodes={total_new_episodes}, "
-        f"episodes={total_episodes_saved}, links={total_links_found}"
+        f"updated_episodes={total_updated_episodes}, episodes={total_episodes_saved}, links={total_links_found}"
     )
     print(json.dumps({"total_processed": len(summary), "items": summary}, ensure_ascii=False, indent=2), flush=True)
 
